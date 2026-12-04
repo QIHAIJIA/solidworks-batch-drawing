@@ -1,0 +1,13 @@
+# 输入/输出里的实际零件与产物不入库
+输入/*
+!输入/.gitkeep
+输出/*
+!输出/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+
+# 运行时
+*.lock
+转换中.lock

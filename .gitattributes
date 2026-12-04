@@ -1,0 +1,13 @@
+* text=auto
+
+# Windows 批处理是 GBK 编码 + CRLF，禁止任何行尾转换
+*.bat binary
+
+# 二进制资源
+*.drwdot binary
+*.sldprt binary
+*.slddrw binary
+*.pdf binary
+*.png binary
+*.stp binary
+*.step binary
