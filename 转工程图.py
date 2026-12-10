@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 r"""
-批量转工程图工具  v1.0
+批量转工程图工具  v1.1
 =====================
 把 SLDPRT / STEP(.stp) 零件批量变成「带 GB 图框 + 4 视图 + 尺寸 + 孔标注」的工程图，
 同时导出同名 PDF。
@@ -398,9 +398,85 @@ def tidy_annotations(dd, logf=None):
     return moved
 
 
+# ---------------------------------------------------------------- 文档卫生
+def _doc_snapshot(app):
+    """记录当前打开的文档标题，用来事后判断哪些是这一轮新开的。"""
+    snap = set()
+    try:
+        for d in (app.GetDocuments() or ()):
+            try:
+                md = dynamic.DumbDispatch(d, 'IModelDoc2')
+                snap.add((md.GetTitle or '').lower())
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return snap
+
+
+def _close_new_docs(app, snap):
+    """关掉快照之后新出现的文档。
+
+    导入 STEP 后 SaveAs2 有时会把「已改名的副本」丢在内存里（标题是 SLDPRT 名、
+    路径为空）。这个残留文档会让后面 InsertModelInPredefinedView 命中的是内存文档而
+    不是磁盘文件，工程图保存后视图全部失去关联 —— 打开就是一张空白图纸（v1.0 实测）。
+    """
+    closed = 0
+    try:
+        for d in (app.GetDocuments() or ()):
+            try:
+                md = dynamic.DumbDispatch(d, 'IModelDoc2')
+                t = (md.GetTitle or '').lower()
+            except Exception:
+                continue
+            if t and t not in snap:
+                try:
+                    app.CloseDoc(t)
+                    closed += 1
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return closed
+
+
+def _close_orphan_docs(app, stem):
+    """关掉「标题是这个零件、但没有任何路径」的残留文档（不动用户正常打开的文件）。"""
+    for ext in ('.SLDPRT', '.STEP', '.STP', '.SLDDRW'):
+        t = (stem + ext).lower()
+        try:
+            for d in (app.GetDocuments() or ()):
+                md = dynamic.DumbDispatch(d, 'IModelDoc2')
+                if (md.GetTitle or '').lower() == t and not (md.GetPathName or ''):
+                    app.CloseDoc(md.GetTitle)
+        except Exception:
+            pass
+
+
+def _model_less_views(dd, model_path):
+    """返回没有关联到指定模型的视图名 —— 空白图纸就是这些视图。"""
+    bad = []
+    try:
+        vs = named_views(dd)
+    except Exception:
+        return bad
+    want = os.path.normcase(os.path.abspath(model_path)) if model_path else ''
+    for v in vs:
+        try:
+            ref = v.GetReferencedModelName
+        except Exception:
+            continue          # 读不到就不判，宁放行不误杀
+        if not ref:
+            bad.append(v.GetName2)
+        elif want and os.path.normcase(os.path.abspath(ref)) != want:
+            bad.append(v.GetName2)
+    return bad
+
+
 # ---------------------------------------------------------------- 单件流程
 def import_neutral(app, src, native_dir, logf=None):
     """STEP/IGES 等中性格式 -> 存成 SLDPRT，返回该 SLDPRT 路径。"""
+    before = _doc_snapshot(app)      # 必须在导入之前拍快照，否则认不出导入产生的文档
     data = None
     try:
         data = app.GetImportFileData(src)
@@ -433,13 +509,16 @@ def import_neutral(app, src, native_dir, logf=None):
         d.SaveAs2(native, 0, False, True)   # 返回值不可靠，用文件是否落盘判断
     except Exception as e:
         log('  SLDPRT 另存失败：%r' % (e,), logf)
-    # 必须按「存盘后的全路径」关文档：STEP 来源的文档 GetTitle 还是 STEP 名，
-    # 按标题关会把文档留在内存里锁住文件，下一步重开工程图就会报 65536。
+    # 关掉这一轮新开的全部文档：STEP 来源的文档标题还是 STEP 名、SaveAs2 之后
+    # 还可能留一个「路径为空」的副本，不清干净就会污染下一步建工程图（出空白图）。
+    gone = _close_new_docs(app, before)
     for key in (native, src):
         try:
             app.CloseDoc(key)
         except Exception:
             pass
+    if gone:
+        log('  清理导入残留文档 %d 个' % gone, logf)
     if not os.path.isfile(native):
         return None
     log('  STEP 已转为 %s' % os.path.basename(native), logf)
@@ -456,6 +535,10 @@ def make_drawing(app, model_path, out_dir, tpl, stem, want_pdf=True, logf=None):
         except Exception:
             pass
 
+    # 防御：内存里若还留着这个零件（无路径的残留文档），插视图会命中它而不是
+    # 磁盘文件，最后存出来是空白图纸。先清掉。
+    _close_orphan_docs(app, stem)
+
     # ---- 第一步：建图（插预定义视图 + 排版），存盘后关掉。
     # SolidWorks 里「导入模型尺寸」只对已经从磁盘打开的工程图有效，
     # 刚新建还没存盘的图调用 InsertModelAnnotations 是空操作，所以必须分两趟。
@@ -470,6 +553,10 @@ def make_drawing(app, model_path, out_dir, tpl, stem, want_pdf=True, logf=None):
         pass
     if not ok:
         raise RuntimeError('预定义视图插入失败（模板或零件路径有问题）')
+    orphan = _model_less_views(dd, model_path)
+    if orphan:
+        raise RuntimeError('视图没有关联到零件文件（%s），继续做也只会得到空白图纸'
+                           % '、'.join(orphan))
 
     layout_views(dd, logf)
 
@@ -591,6 +678,8 @@ def main():
                 model = import_neutral(app, src, native_dir, fh)
                 if not model:
                     raise RuntimeError('中性格式导入失败')
+                log('  提示：STEP 件没有建模特征，只能出视图/图框，'
+                    '尺寸和孔标注需要手工补（要自动标注请直接放 SLDPRT）', fh)
             else:
                 model = src
             make_drawing(app, model, args.output, args.template, stem,
