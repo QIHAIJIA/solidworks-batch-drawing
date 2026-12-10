@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 r"""
-批量转工程图工具  v1.1
+批量转工程图工具  v1.2
 =====================
 把 SLDPRT / STEP(.stp) 零件批量变成「带 GB 图框 + 4 视图 + 尺寸 + 孔标注」的工程图，
 同时导出同名 PDF。
@@ -453,14 +453,15 @@ def _close_orphan_docs(app, stem):
             pass
 
 
-def _model_less_views(dd, model_path):
-    """返回没有关联到指定模型的视图名 —— 空白图纸就是这些视图。"""
+def _model_less_views(dd, model_path, logf=None):
+    """返回完全没有关联模型的视图名 —— 空白图纸就是这些视图。"""
     bad = []
     try:
         vs = named_views(dd)
     except Exception:
         return bad
     want = os.path.normcase(os.path.abspath(model_path)) if model_path else ''
+    other = ''
     for v in vs:
         try:
             ref = v.GetReferencedModelName
@@ -469,7 +470,10 @@ def _model_less_views(dd, model_path):
         if not ref:
             bad.append(v.GetName2)
         elif want and os.path.normcase(os.path.abspath(ref)) != want:
-            bad.append(v.GetName2)
+            other = ref        # 指向别的路径：同名零件已在 SW 里打开，能用，只是要提醒
+    if other and logf:
+        log('  注意：这个零件已经开在 SolidWorks 里（%s），图纸引用的是那一份'
+            % other, logf)
     return bad
 
 
@@ -553,7 +557,7 @@ def make_drawing(app, model_path, out_dir, tpl, stem, want_pdf=True, logf=None):
         pass
     if not ok:
         raise RuntimeError('预定义视图插入失败（模板或零件路径有问题）')
-    orphan = _model_less_views(dd, model_path)
+    orphan = _model_less_views(dd, model_path, logf)
     if orphan:
         raise RuntimeError('视图没有关联到零件文件（%s），继续做也只会得到空白图纸'
                            % '、'.join(orphan))
@@ -688,13 +692,22 @@ def main():
         except Exception as e:
             log('  失败：%r' % (e,), fh)
             fail.append((os.path.basename(src), repr(e)))
-            # 只关掉落在输出目录里的半成品，绝不误关用户自己的文档
+            # 只关掉本工具自己的半成品：落在输出目录里的，或没存过盘的临时图纸。
+            # 绝不误关用户自己的文档。
             try:
                 ad = app.ActiveDoc
                 if ad is not None:
                     p = ad.GetPathName or ''
                     if p and os.path.abspath(p).lower().startswith(os.path.abspath(args.output).lower()):
                         app.CloseDoc(p)
+            except Exception:
+                pass
+            try:
+                for d in (app.GetDocuments() or ()):
+                    md = dynamic.DumbDispatch(d, 'IModelDoc2')
+                    t = md.GetTitle or ''
+                    if not (md.GetPathName or '') and t.lower().startswith(stem.lower()):
+                        app.CloseDoc(t)      # 失败时留下的空白图纸，标题是「零件名 - 图纸N」
             except Exception:
                 pass
     log('-' * 60, fh)
