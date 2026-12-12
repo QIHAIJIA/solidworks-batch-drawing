@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 r"""
-批量转工程图工具  v1.2
+批量转工程图工具  v1.3
 =====================
 把 SLDPRT / STEP(.stp) 零件批量变成「带 GB 图框 + 4 视图 + 尺寸 + 孔标注」的工程图，
 同时导出同名 PDF。
@@ -130,6 +130,102 @@ def connect_sw():
         except Exception:
             continue
     raise RuntimeError('SolidWorks 启动失败，请手动打开 SolidWorks 后重试')
+
+
+def _sw_pid():
+    """当前 sldworks.exe 的进程号，没有就 None。"""
+    import subprocess
+    try:
+        out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq sldworks.exe',
+                              '/FO', 'CSV', '/NH'], capture_output=True, text=True,
+                             timeout=30).stdout or ''
+    except Exception:
+        return None
+    import csv, io
+    for row in csv.reader(io.StringIO(out)):
+        if len(row) >= 2 and row[0].lower() == 'sldworks.exe':
+            try:
+                return int(row[1])
+            except ValueError:
+                continue
+    return None
+
+
+def _pid_alive(pid):
+    """进程还在跑吗（不依赖 COM，SolidWorks 卡死/崩溃时也能判断）。"""
+    import ctypes
+    if not pid:
+        return False
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x1000, False, int(pid))       # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    try:
+        code = ctypes.c_ulong()
+        if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+            return False
+        return code.value == 259                        # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(h)
+
+
+def _rpc_dead(err):
+    """异常是不是「SolidWorks 进程没了」（COM 报 RPC 服务器不可用 / 调用被拒）。"""
+    if isinstance(err, OSError) and getattr(err, 'winerror', None) in (-2147023174, -2147023170):
+        return True
+    s = repr(err)
+    return ('RPC 服务器不可用' in s or 'RPC server is unavailable' in s
+            or '-2147023174' in s or '调用被拒绝' in s or '-2147023170' in s)
+
+
+def restart_sw():
+    """结束残留的 SolidWorks 进程并重新启动，返回 (app, pid)。"""
+    import subprocess
+    try:
+        subprocess.run(['taskkill', '/F', '/IM', 'sldworks.exe'],
+                       capture_output=True, timeout=60)
+    except Exception:
+        pass
+    for _ in range(30):
+        if _sw_pid() is None:
+            break
+        time.sleep(1)
+    exe = SW_EXE if (SW_EXE and os.path.isfile(SW_EXE)) else 'sldworks.exe'
+    try:
+        subprocess.Popen([exe])
+    except OSError:
+        raise RuntimeError('找不到 sldworks.exe，请手动打开 SolidWorks')
+    # 注意：ISldWorks 没有 GetTitle 之类的轻量属性，别在这里做「探测性调用」，
+    # 一旦属性名不存在就会一直被 except 吃掉，白等 4 分钟。
+    for _ in range(80):
+        time.sleep(3)
+        try:
+            app = win32.GetActiveObject('SldWorks.Application')
+        except Exception:
+            continue
+        time.sleep(2)                        # 让它把启动画面/对话框走完
+        return app, _sw_pid()
+    raise RuntimeError('SolidWorks 重启失败（等了 4 分钟仍未注册到 COM）')
+
+
+def _cleanup_partial(app, out_dir, stem):
+    """清掉这一件留下的半成品文档（绝不误关用户自己的文档）。"""
+    try:
+        ad = app.ActiveDoc
+        if ad is not None:
+            p = ad.GetPathName or ''
+            if p and os.path.abspath(p).lower().startswith(os.path.abspath(out_dir).lower()):
+                app.CloseDoc(p)
+    except Exception:
+        pass
+    try:
+        for d in (app.GetDocuments() or ()):
+            md = dynamic.DumbDispatch(d, 'IModelDoc2')
+            t = md.GetTitle or ''
+            if not (md.GetPathName or '') and t.lower().startswith(stem.lower()):
+                app.CloseDoc(t)
+    except Exception:
+        pass
 
 
 def views_of(dd):
@@ -615,6 +711,10 @@ def main():
     ap.add_argument('--template', default=DEFAULT_TPL, help='带预定义视图的 .drwdot 模板')
     ap.add_argument('--no-pdf', action='store_true', help='只出工程图，不导出 PDF')
     ap.add_argument('--only', default='', help='只处理文件名包含该字符串的零件')
+    ap.add_argument('--skip-existing', action='store_true',
+                    help='已经出过工程图的零件跳过（批次中断后接着跑用）')
+    ap.add_argument('--restart-every', type=int, default=8,
+                    help='每成功 N 件重启一次 SolidWorks 清理状态（0=不重启，默认 8）')
     args = ap.parse_args()
 
     if not os.path.isfile(args.template):
@@ -671,47 +771,79 @@ def main():
     global SW_APP
     SW_APP = connect_sw()
     app = SW_APP
+    sw_pid = _sw_pid()
     native_dir = os.path.join(args.output, 'STEP转零件')
-    done, fail = 0, []
+    done, fail, skipped = 0, [], 0
+    last_restart_at = 0
+    retries = 2          # 单件最多重试 2 次（SolidWorks 崩溃也算一次）
     for i, src in enumerate(files, 1):
         stem = os.path.splitext(os.path.basename(src))[0]
+        drw = os.path.join(args.output, stem + '.SLDDRW')
+        pdf = os.path.join(args.output, stem + '.pdf')
+        if args.skip_existing and os.path.isfile(drw) and (args.no_pdf or os.path.isfile(pdf)):
+            log('[%d/%d] %s  已经生成过，跳过' % (i, len(files), os.path.basename(src)), fh)
+            skipped += 1
+            continue
         log('[%d/%d] %s' % (i, len(files), os.path.basename(src)), fh)
-        try:
-            ext = os.path.splitext(src)[1].lower()
-            if ext in NEUTRAL_EXT:
-                model = import_neutral(app, src, native_dir, fh)
-                if not model:
-                    raise RuntimeError('中性格式导入失败')
-                log('  提示：STEP 件没有建模特征，只能出视图/图框，'
-                    '尺寸和孔标注需要手工补（要自动标注请直接放 SLDPRT）', fh)
-            else:
-                model = src
-            make_drawing(app, model, args.output, args.template, stem,
-                         want_pdf=not args.no_pdf, logf=fh)
-            done += 1
-        except Exception as e:
-            log('  失败：%r' % (e,), fh)
-            fail.append((os.path.basename(src), repr(e)))
-            # 只关掉本工具自己的半成品：落在输出目录里的，或没存过盘的临时图纸。
-            # 绝不误关用户自己的文档。
+        attempt = 0
+        while True:
+            attempt += 1
+            if sw_pid and not _pid_alive(sw_pid):
+                log('  SolidWorks 进程已经不在了，先重启', fh)
+                try:
+                    app, sw_pid = restart_sw()
+                except Exception as e:
+                    log('  重启失败：%r' % (e,), fh)
+                    fail.append((os.path.basename(src), repr(e)))
+                    break
             try:
-                ad = app.ActiveDoc
-                if ad is not None:
-                    p = ad.GetPathName or ''
-                    if p and os.path.abspath(p).lower().startswith(os.path.abspath(args.output).lower()):
-                        app.CloseDoc(p)
-            except Exception:
-                pass
+                ext = os.path.splitext(src)[1].lower()
+                if ext in NEUTRAL_EXT:
+                    model = import_neutral(app, src, native_dir, fh)
+                    if not model:
+                        raise RuntimeError('中性格式导入失败')
+                    log('  提示：STEP 件没有建模特征，只能出视图/图框，'
+                        '尺寸和孔标注需要手工补（要自动标注请直接放 SLDPRT）', fh)
+                else:
+                    model = src
+                make_drawing(app, model, args.output, args.template, stem,
+                             want_pdf=not args.no_pdf, logf=fh)
+                done += 1
+                break
+            except Exception as e:
+                dead = _rpc_dead(e)
+                log('  %s：%r' % ('SolidWorks 崩溃了' if dead else '失败', e), fh)
+                _cleanup_partial(app, args.output, stem)
+                # 这一件写出来的文件可能是坏的（SolidWorks 崩在写入/打开时），重来先删掉
+                for f in (drw, pdf):
+                    try:
+                        os.remove(f)
+                    except OSError:
+                        pass
+                if attempt <= retries:
+                    if dead:
+                        log('  重启 SolidWorks 后重试这一件（第 %d 次重试）' % attempt, fh)
+                        try:
+                            app, sw_pid = restart_sw()
+                        except Exception as e2:
+                            log('  重启失败：%r' % (e2,), fh)
+                            fail.append((os.path.basename(src), repr(e)))
+                            break
+                    else:
+                        log('  重试第 %d 次' % attempt, fh)
+                    continue
+                fail.append((os.path.basename(src), repr(e)))
+                break
+        if (args.restart_every and done and done % args.restart_every == 0
+                and done != last_restart_at):
+            last_restart_at = done
+            log('  已连续处理 %d 件，重启 SolidWorks 清理状态' % done, fh)
             try:
-                for d in (app.GetDocuments() or ()):
-                    md = dynamic.DumbDispatch(d, 'IModelDoc2')
-                    t = md.GetTitle or ''
-                    if not (md.GetPathName or '') and t.lower().startswith(stem.lower()):
-                        app.CloseDoc(t)      # 失败时留下的空白图纸，标题是「零件名 - 图纸N」
-            except Exception:
-                pass
+                app, sw_pid = restart_sw()
+            except Exception as e:
+                log('  重启失败：%r' % (e,), fh)
     log('-' * 60, fh)
-    log('完成 %d / %d' % (done, len(files)), fh)
+    log('完成 %d / %d%s' % (done, len(files), ('（跳过 %d 个已完成的）' % skipped) if skipped else ''), fh)
     for n, e in fail:
         log('  失败：%s  (%s)' % (n, e), fh)
     log('输出目录：%s' % args.output, fh)
